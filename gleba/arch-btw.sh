@@ -4,12 +4,13 @@ set -e
 cleanup() {
     exit_code=$?
     if [ "$exit_code" -ne 0 ]; then
-        echo "Error: Installation failed (exit code $exit_code). Cleaning up..." >&2
+        echo "Error: Installation failed (exit code $exit_code). Unmounting /mnt..." >&2
         umount -R /mnt 2>/dev/null || true
     fi
 }
 trap cleanup EXIT
 
+DISK="/dev/sda"
 BOOT_MODE="uefi"
 PART_TABLE="gpt"
 USE_QEMU=0
@@ -17,13 +18,16 @@ ROOT_PASS=""
 USER_PASS=""
 HOSTNAME="archbtw"
 USERNAME="opc"
+SSH_KEY=""
 
 usage() {
-    echo "Usage: $0 -r <root_password> -p <user_password> [-H <hostname>] [-u <username>] [-m uefi|bios] [-t gpt|mbr] [-q]"
+    echo "Usage: $0 -r <root_pass> -p <user_pass> [-d <disk>] [-H <hostname>] [-u <username>] [-k <pubkey_or_file>] [-m uefi|bios] [-t gpt|mbr] [-q]"
     echo "  -r  Root password (required)"
     echo "  -p  User password (required)"
+    echo "  -d  Target disk (default: /dev/sda)"
     echo "  -H  Hostname (default: archbtw)"
     echo "  -u  Username (default: opc)"
+    echo "  -k  SSH public key string or path to .pub file (recommended; password SSH is disabled)"
     echo "  -m  Boot mode: 'uefi' (default) or 'bios'"
     echo "  -t  Partition table: 'gpt' (default) or 'mbr' (bios only)"
     echo "  -q  Install and enable qemu-guest-agent (omit for bare-metal)"
@@ -31,12 +35,14 @@ usage() {
     exit 1
 }
 
-while getopts "r:p:H:u:m:t:qh" opt; do
+while getopts "r:p:d:H:u:k:m:t:qh" opt; do
     case "$opt" in
         r) ROOT_PASS="$OPTARG" ;;
         p) USER_PASS="$OPTARG" ;;
+        d) DISK="$OPTARG" ;;
         H) HOSTNAME="$OPTARG" ;;
         u) USERNAME="$OPTARG" ;;
+        k) SSH_KEY="$OPTARG" ;;
         m) BOOT_MODE="$OPTARG" ;;
         t) PART_TABLE="$OPTARG" ;;
         q) USE_QEMU=1 ;;
@@ -45,15 +51,26 @@ while getopts "r:p:H:u:m:t:qh" opt; do
 done
 shift $((OPTIND - 1))
 
+# Pre-flight checks
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Error: This script must be run as root." >&2
+    exit 1
+fi
+
 if [ -z "$ROOT_PASS" ] || [ -z "$USER_PASS" ]; then
-    echo "Error: Both -r (root password) and -p (user password) are required."
+    echo "Error: Both -r (root password) and -p (user password) are required." >&2
     usage
+fi
+
+if [ ! -b "$DISK" ]; then
+    echo "Error: Target disk '$DISK' is not a valid block device." >&2
+    exit 1
 fi
 
 case "$BOOT_MODE" in
     uefi|bios) ;;
     *)
-        echo "Error: Invalid boot mode '$BOOT_MODE'. Use 'uefi' or 'bios'."
+        echo "Error: Invalid boot mode '$BOOT_MODE'. Use 'uefi' or 'bios'." >&2
         exit 1
         ;;
 esac
@@ -61,43 +78,75 @@ esac
 case "$PART_TABLE" in
     gpt|mbr) ;;
     *)
-        echo "Error: Invalid partition table '$PART_TABLE'. Use 'gpt' or 'mbr'."
+        echo "Error: Invalid partition table '$PART_TABLE'. Use 'gpt' or 'mbr'." >&2
         exit 1
         ;;
 esac
 
 if [ "$BOOT_MODE" = "uefi" ] && [ "$PART_TABLE" = "mbr" ]; then
-    echo "Error: UEFI boot mode requires a GPT partition table."
+    echo "Error: UEFI boot mode requires a GPT partition table." >&2
     exit 1
 fi
+
+# Resolve SSH key if a file path was provided
+SSH_PUBKEY=""
+if [ -n "$SSH_KEY" ]; then
+    if [ -f "$SSH_KEY" ]; then
+        SSH_PUBKEY="$(cat "$SSH_KEY")"
+    else
+        SSH_PUBKEY="$SSH_KEY"
+    fi
+else
+    echo "Warning: No SSH key (-k) provided. Password SSH is disabled, so you will need local console access to add one later." >&2
+fi
+
+# Handle NVMe/MMC/loop partition naming (e.g., nvme0n1p1 vs sda1)
+case "$DISK" in
+    *nvme*|*mmcblk*|*loop*) PART_PREFIX="${DISK}p" ;;
+    *) PART_PREFIX="$DISK" ;;
+esac
 
 timedatectl set-ntp true
 pacman -Sy --noconfirm archlinux-keyring
 
-wipefs -a /dev/sda
+wipefs -a "$DISK"
 
 if [ "$BOOT_MODE" = "uefi" ]; then
     # UEFI + GPT: 512M EFI System Partition (ef00) + root (8300)
-    printf "n\n\n\n+512M\nef00\nn\n\n\n\n8300\nw\ny\n" | gdisk /dev/sda
-    mkfs.fat -F32 /dev/sda1
-    mkfs.ext4 -F /dev/sda2
-    mount /dev/sda2 /mnt
-    mount --mkdir /dev/sda1 /mnt/boot
+    sgdisk -Z "$DISK"
+    sgdisk -n 1:0:+512M -t 1:ef00 -n 2:0:0 -t 2:8300 "$DISK"
+    partprobe "$DISK" && udevadm settle
+    mkfs.fat -F32 "${PART_PREFIX}1"
+    mkfs.ext4 -F "${PART_PREFIX}2"
+    mount "${PART_PREFIX}2" /mnt
+    mount --mkdir "${PART_PREFIX}1" /mnt/boot
 elif [ "$PART_TABLE" = "gpt" ]; then
     # BIOS + GPT: 1M BIOS boot partition (ef02) + root (8300)
-    printf "n\n\n\n+1M\nef02\nn\n\n\n\n8300\nw\ny\n" | gdisk /dev/sda
-    mkfs.ext4 -F /dev/sda2
-    mount /dev/sda2 /mnt
+    sgdisk -Z "$DISK"
+    sgdisk -n 1:0:+1M -t 1:ef02 -n 2:0:0 -t 2:8300 "$DISK"
+    partprobe "$DISK" && udevadm settle
+    mkfs.ext4 -F "${PART_PREFIX}2"
+    mount "${PART_PREFIX}2" /mnt
 else
     # BIOS + MBR: single bootable Linux partition
-    printf "label: dos\n,,83,*\n" | sfdisk /dev/sda
-    mkfs.ext4 -F /dev/sda1
-    mount /dev/sda1 /mnt
+    printf "label: dos\n,,83,*\n" | sfdisk "$DISK"
+    partprobe "$DISK" && udevadm settle
+    mkfs.ext4 -F "${PART_PREFIX}1"
+    mount "${PART_PREFIX}1" /mnt
 fi
 
 PKGS="base linux linux-firmware sudo vim nano networkmanager openssh grub tmux"
 [ "$BOOT_MODE" = "uefi" ] && PKGS="$PKGS efibootmgr"
 [ "$USE_QEMU" -eq 1 ] && PKGS="$PKGS qemu-guest-agent"
+
+# Auto-detect CPU microcode on bare-metal installs
+if [ "$USE_QEMU" -eq 0 ]; then
+    if grep -q "AuthenticAMD" /proc/cpuinfo; then
+        PKGS="$PKGS amd-ucode"
+    elif grep -q "GenuineIntel" /proc/cpuinfo; then
+        PKGS="$PKGS intel-ucode"
+    fi
+fi
 
 # shellcheck disable=SC2086
 pacstrap -K /mnt $PKGS
@@ -111,6 +160,8 @@ HOSTNAME="$3"
 USERNAME="$4"
 BOOT_MODE="$5"
 USE_QEMU="$6"
+DISK="$7"
+SSH_PUBKEY="$8"
 
 ln -sf /usr/share/zoneinfo/America/New_York /etc/localtime
 hwclock --systohc
@@ -129,10 +180,18 @@ printf "%s:%s\n" "root" "$ROOT_PASS" | chpasswd
 printf "%s:%s\n" "$USERNAME" "$USER_PASS" | chpasswd
 sed -i "s/^# %wheel ALL=(ALL:ALL) NOPASSWD: ALL/%wheel ALL=(ALL:ALL) NOPASSWD: ALL/" /etc/sudoers
 
+if [ -n "$SSH_PUBKEY" ]; then
+    mkdir -p "/home/$USERNAME/.ssh"
+    printf "%s\n" "$SSH_PUBKEY" > "/home/$USERNAME/.ssh/authorized_keys"
+    chmod 700 "/home/$USERNAME/.ssh"
+    chmod 600 "/home/$USERNAME/.ssh/authorized_keys"
+    chown -R "$USERNAME:$USERNAME" "/home/$USERNAME/.ssh"
+fi
+
 if [ "$BOOT_MODE" = "uefi" ]; then
     grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id=GRUB --removable
 else
-    grub-install --target=i386-pc /dev/sda
+    grub-install --target=i386-pc "$DISK"
 fi
 grub-mkconfig -o /boot/grub/grub.cfg
 
@@ -142,6 +201,6 @@ KbdInteractiveAuthentication no
 PermitRootLogin no
 PubkeyAuthentication yes
 EOF
-' _ "$ROOT_PASS" "$USER_PASS" "$HOSTNAME" "$USERNAME" "$BOOT_MODE" "$USE_QEMU"
+' _ "$ROOT_PASS" "$USER_PASS" "$HOSTNAME" "$USERNAME" "$BOOT_MODE" "$USE_QEMU" "$DISK" "$SSH_PUBKEY"
 
 umount -R /mnt && poweroff
