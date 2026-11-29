@@ -57,9 +57,22 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-if [ -z "$ROOT_PASS" ] || [ -z "$USER_PASS" ]; then
-    echo "Error: Both -r (root password) and -p (user password) are required." >&2
-    usage
+prompt_pass() {
+    label="$1"
+    stty -echo
+    printf "%s: " "$label" >&2
+    IFS= read -r pass
+    stty echo
+    printf "\n" >&2
+    printf "%s" "$pass"
+}
+
+if [ -z "$ROOT_PASS" ]; then
+    ROOT_PASS="$(prompt_pass "Enter root password")"
+fi
+
+if [ -z "$USER_PASS" ]; then
+    USER_PASS="$(prompt_pass "Enter password for $USERNAME")"
 fi
 
 if [ ! -b "$DISK" ]; then
