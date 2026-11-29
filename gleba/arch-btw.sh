@@ -1,6 +1,15 @@
 #!/usr/bin/sh
 set -e
 
+cleanup() {
+    exit_code=$?
+    if [ "$exit_code" -ne 0 ]; then
+        echo "Error: Installation failed (exit code $exit_code). Cleaning up..." >&2
+        umount -R /mnt 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+
 BOOT_MODE="uefi"
 PART_TABLE="gpt"
 USE_QEMU=0
